@@ -1,0 +1,228 @@
+import streamlit as st
+import numpy as np
+import pandas as pd
+from ollama import chat
+import json
+import re
+import matplotlib.pyplot as plt
+import matplotlib.font_manager as fm
+import plotly.graph_objects as go
+import plotly.express as px
+
+# categories
+amharic_categories = ["ስፖርት", "ፖለቲካ", "ቢዝነስ", "መዝናኛ"]
+english_categories = ["Sports", "Politics", "Business", "Entertainment"]
+
+# Map Amharic to English for analysis
+category_map = {
+    "ስፖርት": "Sports",
+    "ፖለቲካ": "Politics",
+    "ቢዝነስ": "Business",
+    "መዝናኛ": "Entertainment",
+}
+
+
+def load_accuracy_data():
+    try:
+        df = pd.read_csv("checkpoint_predictions.csv")
+
+        # Overall accuracy (from your results)
+        overall_acc = {"gemma3": 0.850, "deepseek-r1": 0.460, "mistral": 0.560}
+
+        # Map Amharic categories to English
+        df["category_en"] = df["category"].map(category_map)
+
+        # Calculate per-category accuracy for each model
+        per_category_acc = {}
+        for model in ["gemma3", "deepseek-r1", "mistral"]:
+            pred_col = f"pred_{model}"
+            if pred_col in df.columns:
+                category_acc = {}
+                for cat in english_categories:
+                    mask = df["category_en"] == cat
+                    if mask.sum() > 0:
+                        correct = (
+                            df[mask]["category_en"]
+                            == df[mask][pred_col].map(category_map)
+                        ).sum()
+                        category_acc[cat] = correct / mask.sum()
+                    else:
+                        category_acc[cat] = 0.0
+                per_category_acc[model] = category_acc
+
+        # Real category distribution
+        category_dist = df["category_en"].value_counts().to_dict()
+
+        # Predicted category distribution for each model
+        pred_category_dist = {}
+        for model in ["gemma3", "deepseek-r1", "mistral"]:
+            pred_col = f"pred_{model}"
+            if pred_col in df.columns:
+                pred_dist = df[pred_col].map(category_map).value_counts().to_dict()
+                pred_category_dist[model] = pred_dist
+
+        return overall_acc, per_category_acc, category_dist, pred_category_dist, df
+    except FileNotFoundError:
+        st.warning("checkpoint_predictions.csv not found. Using mock data.")
+        return None, None, None, None, None
+
+
+# Extract JSON from LLM text
+def extract_json_from_text(text):
+    match = re.search(r"\{.*\}", text, flags=re.DOTALL)
+    if not match:
+        return None
+    try:
+        return json.loads(match.group())
+    except json.JSONDecodeError:
+        return None
+
+
+# Get category probabilities from Ollama model
+def ollama_predict_proba(text, categories, language="auto", model_name="gemma3"):
+    prompt = f"""
+You are a JSON API. The following text is in {language}.
+Return ONLY valid JSON with probabilities for the categories.
+
+Categories: {categories}
+
+Text: "{text}"
+
+Format exactly like:
+{json.dumps({c: "<prob>" for c in categories})}
+"""
+    response = chat(model=model_name, messages=[{"role": "user", "content": prompt}])
+    proba_dict = extract_json_from_text(response.message.content.strip())
+    if not proba_dict:
+        probs = np.array([1.0 / len(categories)] * len(categories))
+    else:
+        probs = np.array([float(proba_dict.get(c, 0.0)) for c in categories])
+
+    # Normalize to sum to 1
+    total = probs.sum()
+    if total > 0:
+        probs = probs / total
+    else:
+        probs = np.ones(len(categories)) / len(categories)
+
+    return probs
+
+
+import re
+import numpy as np
+
+
+def clean_num(x):
+    """Convert strings like '<0.5>', '5.0%', ' 0.23 ', etc. into floats safely."""
+    cleaned = re.sub(r"[^0-9eE\.\-]", "", str(x))  # keep only numeric characters
+    return float(cleaned) if cleaned else 0.0
+
+
+# Word-level attribution using leave-one-out method
+def word_attribution_fast(text, categories, model_name="gemma3"):
+    words = text.split()
+    language = "Amharic" if categories == amharic_categories else "English"
+
+    # Full probabilities
+    full_probs_raw = ollama_predict_proba(text, categories, language, model_name)
+    full_probs = np.array([clean_num(p) for p in full_probs_raw])
+
+    predicted_idx = np.argmax(full_probs)
+    predicted_cat = categories[predicted_idx]
+    full_prob_pred = full_probs[predicted_idx]
+
+    contrib = []
+    for i, w in enumerate(words):
+        text_loo = " ".join(words[:i] + words[i + 1 :])
+        probs_loo_raw = ollama_predict_proba(text_loo, categories, language, model_name)
+        probs_loo = np.array([clean_num(p) for p in probs_loo_raw])
+
+        contrib.append(full_prob_pred - probs_loo[predicted_idx])
+
+    contrib = np.array(contrib)
+
+    if contrib.sum() > 0:
+        contrib = contrib / contrib.sum() * full_prob_pred
+    else:
+        contrib = np.zeros_like(contrib)
+
+    return words, contrib, full_probs, predicted_cat
+
+
+# the above code was generated by GPT-5 at 7 am on November 23, 2025 to
+# implement word-level attribution using leave-one-out method for text classification models.
+
+
+# Plot attributions as waterfall plot
+def plot_attributions(words, contrib, categories=None, predicted_category=None):
+    ethiopic_font = fm.FontProperties(
+        fname="/Users/Meron/Library/Fonts/NotoSansEthiopic-Regular.ttf"
+    )
+    mono_font = fm.FontProperties(
+        fname="/Users/Meron/Library/Fonts/NotoMono-Regular.ttf"
+    )
+
+    cumulative = np.cumsum(contrib)
+    starts = np.concatenate(([0], cumulative[:-1]))
+    colors = ["green" if c >= 0 else "red" for c in contrib]
+
+    fig, ax = plt.subplots(figsize=(10, max(4, len(words) * 0.35)))
+
+    for i, (word, start, c, color) in enumerate(zip(words, starts, contrib, colors)):
+        ax.bar(i, c, bottom=start, color=color, edgecolor="black", linewidth=0.8)
+        ax.text(
+            i,
+            start + c / 2,
+            f"{c:.2f}",
+            ha="center",
+            va="center",
+            fontproperties=mono_font,
+            color="white" if abs(c) > 0.03 else "black",
+        )
+
+    ax.bar(len(words), cumulative[-1], color="#333333", edgecolor="black")
+    ax.text(
+        len(words),
+        cumulative[-1] / 2,
+        f"Total\n{cumulative[-1]:.2f}",
+        ha="center",
+        va="center",
+        fontproperties=mono_font,
+        color="white",
+    )
+
+    ax.set_xticks(range(len(words) + 1))
+    ax.set_xticklabels(
+        list(words) + ["ጠቅላላ"],
+        rotation=45,
+        ha="right",
+        fontproperties=(
+            ethiopic_font if categories == amharic_categories else mono_font
+        ),
+    )
+
+    ax.set_ylabel("Cumulative Contribution", fontproperties=mono_font)
+    ax.set_title(
+        f"Waterfall Contribution Plot ({predicted_category})",
+        fontproperties=mono_font,
+        fontsize=14,
+    )
+
+    plt.tight_layout()
+    return fig
+
+
+# Real category distribution pie chart
+def plot_true_category_distribution(category_dist):
+    labels = list(category_dist.keys())
+    values = list(category_dist.values())
+
+    fig = px.pie(
+        names=labels, values=values, title="True Category Distribution", hole=0.35
+    )
+
+    fig.update_layout(
+        legend_title_text="Categories", margin=dict(l=10, r=10, t=40, b=10)
+    )
+
+    return fig
