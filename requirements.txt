@@ -1,0 +1,8 @@
+ollama 
+streamlit 
+numpy
+pandas 
+matplotlib
+plotly
+
+
